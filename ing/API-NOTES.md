@@ -14,11 +14,55 @@ GET  https://api.ing.ingdirect.es/position-keeping
 POST https://api.ing.ingdirect.es/v2/products/transactions/search
 GET  https://ing.ingdirect.es/genoma_api/rest/sca/documentation   (legacy, SCA only)
 GET  https://api.ing.ingdirect.es/saf/tpa/accesstoken/synchronize (post-SCA token refresh)
+GET  https://ing.ingdirect.es/genoma_api/rest/products/{V1ID}/movements (legacy, cards without a v2 UUID only)
 ```
 
 `/position-keeping` returns the product list (and balances).
-`/search` is the only data-fetching endpoint we use — it covers
-checking, savings, and credit-card products in a unified shape.
+`/search` is the main data-fetching endpoint — it covers checking,
+savings, and credit-card products in a unified shape. The one
+exception is credit cards that have no v2 UUID (next section).
+
+## Cards without a v2 UUID: legacy `/movements`
+
+`/position-keeping` only fills the `{"type":"UUID"}` identifier for
+the **Principal** holder's active card. Adicional-holder plastics (a
+second cardholder on the same line) and cancelled cards carry an
+empty placeholder, so `/search` can't reach them. Before this
+fallback, such a card synced balance-only, with zero transactions.
+
+The bank's own SPA lists those cards' movements through the legacy,
+cookie-authenticated per-product endpoint, keyed by the V1ID
+(`legacyProducts[].uuid`):
+
+```
+GET /genoma_api/rest/products/{V1ID}/movements
+    ?fromDate=DD/MM/YYYY&toDate=DD/MM/YYYY&limit=100&offset=N&filterEru=false&status=
+```
+
+Verified live 2026-12-16 on an Adicional card (3 years of history,
+~750 rows):
+
+- **No SCA gate.** A 3-year range answers `moreSca: false` on a plain
+  session, so the workflow always asks for 3 years (`days_ago: 1095`,
+  the same range the SPA requests), independent of `lookback_days`.
+- **`total` is not a total** — it reads `offset + 8`. Paginate until a
+  short page (the framework's offset paginator does exactly that).
+- **Rows are signed** (purchases negative, refunds `tranCode: AB` and
+  campaign cashback `AM` positive) and carry `status.description`
+  (`Pendiente de liquidar` / `Liquidado`). The pending rows sum to
+  exactly the card's `monthPurchasesAmount`.
+- **`uuid` is per-session re-encrypted** (the V1ID nonce problem
+  below) — never an id source. Each row also carries `crossingCode`
+  (the card-network reference) and `operationId` (`<seq>|<statement
+  cycle>`); both were present and unique on every row. The normalizer
+  keys rows as **`legacy-xc:<PAN last-4>:<crossingCode>`**, preferring
+  it to `operationId` because the cycle suffix is statement-assigned.
+  Stability of `crossingCode` across a pending → `Liquidado`
+  transition was not yet observed when this shipped; re-check after a
+  statement close.
+- `description` is `"Pago en " + store`; the normalizer serves the raw
+  padded `store` (the same shape `/search` gives the principal card),
+  falling back to `description` when `store` is blank.
 
 ## Product types and what we serve
 

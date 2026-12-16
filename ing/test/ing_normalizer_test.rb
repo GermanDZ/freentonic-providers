@@ -819,4 +819,89 @@ class IngNormalizerTest < Minitest::Test
     serialized = wire.to_s
     refute_includes serialized, "_cents"
   end
+
+  # --- Legacy /movements card rows (cards without a v2 UUID) ----------
+  #
+  # Adicional-holder plastics have no v2 UUID, so their history comes from
+  # legacy /movements. Those rows carry a per-session re-encrypted `uuid`;
+  # the stable identity is the card-network crossingCode.
+
+  def legacy_card_movement(overrides = {})
+    {
+      "uuid"          => "___V1ID___session-nonce-a___V1ID___",
+      "status"        => { "description" => "Liquidado" },
+      "operationId"   => "23|168",
+      "cardNumber"    => "4174800000001095",
+      "store"         => "SUPERMERCADO CENTRO           MADRID",
+      "description"   => "Pago en SUPERMERCADO CENTRO           MADRID",
+      "crossingCode"  => "7000000001",
+      "tranCode"      => "FV",
+      "amount"        => -94.58,
+      "currency"      => "EUR",
+      "effectiveDate" => "11/12/2026"
+    }.merge(overrides)
+  end
+
+  def legacy_card_payload(*movements)
+    normalizer.call([credit_card_product("uuid" => "cc-adicional",
+                                         "productNumber" => "4174800000001095",
+                                         "movements" => movements)])
+  end
+
+  def test_legacy_card_row_keyed_on_crossing_code_not_session_uuid
+    txn = legacy_card_payload(legacy_card_movement).transactions.first
+
+    assert_equal "legacy-xc:1095:7000000001", txn.source_id
+  end
+
+  def test_legacy_card_row_id_stable_across_sessions
+    a = legacy_card_payload(legacy_card_movement).transactions.first
+    b = legacy_card_payload(
+      legacy_card_movement("uuid" => "___V1ID___session-nonce-b___V1ID___")
+    ).transactions.first
+
+    assert_equal a.id, b.id
+  end
+
+  def test_legacy_card_row_translation
+    txn = legacy_card_payload(legacy_card_movement).transactions.first
+
+    assert_equal Date.new(2026, 12, 11), txn.date
+    assert_equal BigDecimal("-94.58"), txn.amount
+    assert_equal "posted", txn.status
+    # Raw padded store, like /search gives the principal card — not
+    # "Pago en <store> — <store>".
+    assert_equal "SUPERMERCADO CENTRO           MADRID", txn.description
+  end
+
+  def test_legacy_card_pending_row_maps_to_pending
+    mv = legacy_card_movement("status" => { "description" => "Pendiente de liquidar" })
+    assert_equal "pending", legacy_card_payload(mv).transactions.first.status
+  end
+
+  def test_legacy_card_refund_keeps_positive_sign
+    mv = legacy_card_movement("crossingCode" => "7000000004", "tranCode" => "AB",
+                              "amount" => 267.98,
+                              "description" => "Abono en TIENDA DEPORTES S.A.          MADRID",
+                              "store" => "TIENDA DEPORTES S.A.          MADRID")
+    assert_equal BigDecimal("267.98"), legacy_card_payload(mv).transactions.first.amount
+  end
+
+  def test_legacy_card_row_without_store_falls_back_to_description
+    mv = legacy_card_movement("crossingCode" => "7000000005", "tranCode" => "AM",
+                              "amount" => 0.42, "store" => "  ",
+                              "description" => "Abono por campaña Abono Shopping NARANJA:GASOLINERA")
+    assert_equal "Abono por campaña Abono Shopping NARANJA:GASOLINERA",
+                 legacy_card_payload(mv).transactions.first.description
+  end
+
+  def test_legacy_card_rows_get_distinct_ids
+    txns = legacy_card_payload(
+      legacy_card_movement,
+      legacy_card_movement("crossingCode" => "7000000002", "operationId" => "25|169",
+                           "uuid" => "___V1ID___other___V1ID___")
+    ).transactions
+
+    assert_equal 2, txns.map(&:id).uniq.size
+  end
 end

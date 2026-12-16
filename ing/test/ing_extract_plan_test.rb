@@ -36,14 +36,23 @@ class IngExtractPlanTest < Minitest::Test
   # uuids (single-element in the plan's per-product calls), recording
   # each call so tests can pin the one-call-per-UUID invariant.
   class StubClient
-    attr_accessor :position_keeping_response, :v2_search_rows_by_uuid
-    attr_reader :v2_search_calls, :endpoint_calls
+    attr_accessor :position_keeping_response, :v2_search_rows_by_uuid,
+                  :legacy_movements_by_product
+    attr_reader :v2_search_calls, :legacy_calls, :endpoint_calls
 
     def initialize
-      @v2_search_rows_by_uuid    = {}
-      @position_keeping_response = nil
-      @v2_search_calls           = []
-      @endpoint_calls            = []
+      @v2_search_rows_by_uuid      = {}
+      @legacy_movements_by_product = {}
+      @position_keeping_response   = nil
+      @v2_search_calls             = []
+      @legacy_calls                = []
+      @endpoint_calls              = []
+    end
+
+    def fetch_legacy_card_movements(product_id:, from_date:, to_date:)
+      @endpoint_calls << :fetch_legacy_card_movements
+      @legacy_calls << { product_id: product_id, from_date: from_date, to_date: to_date }
+      Array(@legacy_movements_by_product[product_id])
     end
 
     def fetch_position_keeping
@@ -288,9 +297,42 @@ class IngExtractPlanTest < Minitest::Test
     assert_equal 3, movements_for(result, "p-asset").size
   end
 
-  # --- No v2 UUID: skipped loudly, kept as product -------------------
+  # --- No v2 UUID: non-card skipped loudly, kept as product ----------
 
-  def test_product_without_v2_uuid_skips_with_warning
+  def test_non_card_product_without_v2_uuid_skips_with_warning
+    client = StubClient.new
+    client.position_keeping_response = {
+      "products" => [
+        { "identifiers" => [{ "type" => "LOCAL_UUID", "value" => "p-asset" }] }
+      ],
+      "legacyProducts" => [asset_product(uuid: "p-asset")]
+    }
+
+    result, _stdout, stderr = run_plan(client, from_date: SHORT_LOOKBACK)
+
+    refute_includes client.endpoint_calls, :fetch_v2_search
+    refute_includes client.endpoint_calls, :fetch_legacy_card_movements
+    assert_match(/No v2 UUID for/, stderr.string)
+    refute_nil product_in(result, "p-asset"), "product must stay in the payload"
+    assert_empty movements_for(result, "p-asset")
+  end
+
+  # --- No v2 UUID on a credit card: legacy /movements fallback --------
+  #
+  # /position-keeping only fills the v2 UUID for the Principal holder's
+  # active card; Adicional plastics fall back to the legacy per-card
+  # /movements endpoint over a fixed 3-year window (independent of the
+  # lookback, which only drives /search's SCA-gated range).
+
+  def legacy_card_rows
+    [
+      { "uuid" => "___V1ID___nonce-a___V1ID___", "operationId" => "26|169",
+        "crossingCode" => "7000000003", "cardNumber" => "4174800000001095",
+        "amount" => -40.0, "effectiveDate" => "14/12/2026" }
+    ]
+  end
+
+  def test_card_without_v2_uuid_fetches_legacy_movements
     client = StubClient.new
     client.position_keeping_response = {
       "products" => [
@@ -298,12 +340,47 @@ class IngExtractPlanTest < Minitest::Test
       ],
       "legacyProducts" => [card_product(uuid: "p-card")]
     }
+    client.legacy_movements_by_product = { "p-card" => legacy_card_rows }
 
-    result, _stdout, stderr = run_plan(client, from_date: SHORT_LOOKBACK)
+    result, stdout, stderr = run_plan(client, from_date: SHORT_LOOKBACK)
 
     refute_includes client.endpoint_calls, :fetch_v2_search
-    assert_match(/No v2 UUID for/, stderr.string)
-    refute_nil product_in(result, "p-card"), "product must stay in the payload"
+    assert_equal 1, client.legacy_calls.size
+    call = client.legacy_calls.first
+    assert_equal "p-card", call[:product_id]
+    assert_equal Date.today - 1095, call[:from_date]
+    assert_equal Date.today, call[:to_date]
+    assert_match(/legacy \/movements/, stdout.string)
+    refute_match(/skipping extraction/, stderr.string)
+    assert_equal legacy_card_rows, movements_for(result, "p-card"),
+                 "legacy rows attach verbatim; translation is the normalizer's job"
+  end
+
+  def test_card_with_v2_uuid_never_touches_legacy_movements
+    client = StubClient.new
+    client.position_keeping_response = position_keeping_response
+    client.legacy_movements_by_product = { "p-card" => legacy_card_rows }
+
+    run_plan(client, from_date: SHORT_LOOKBACK)
+
+    assert_empty client.legacy_calls
+  end
+
+  def test_legacy_movements_failure_degrades_to_no_rows
+    client = StubClient.new
+    client.position_keeping_response = {
+      "products" => [
+        { "identifiers" => [{ "type" => "LOCAL_UUID", "value" => "p-card" }] }
+      ],
+      "legacyProducts" => [card_product(uuid: "p-card")]
+    }
+    def client.fetch_legacy_card_movements(**)
+      raise StandardError, "boom"
+    end
+
+    result, = run_plan(client, from_date: SHORT_LOOKBACK)
+
+    refute_nil product_in(result, "p-card")
     assert_empty movements_for(result, "p-card")
   end
 

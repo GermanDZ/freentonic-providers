@@ -203,6 +203,32 @@ api_client:
       method: GET
       base:   "https://api.ing.ingdirect.es"
       path:   "/position-keeping"
+    # Legacy per-card movements — legacy host, cookie auth. Used ONLY for
+    # credit cards /position-keeping exposes without a v2 UUID (Adicional-
+    # holder plastics), which /search cannot reach. This is the same call
+    # the bank's own SPA makes to list those cards' movements.
+    #
+    #  - The row `uuid` is re-encrypted per session — never an id source.
+    #    The normalizer keys these rows on `crossingCode` (the card-network
+    #    reference, unique per movement and stable across sessions).
+    #  - The envelope's `total` is NOT a total (it reads offset + 8); the
+    #    offset paginator stops on the first short page instead.
+    #  - No SCA gate: a 3-year range answers `moreSca: false` on a
+    #    plain low-LoA session (verified live 2026-12-16).
+    - name: fetch_legacy_card_movements
+      method: GET
+      path:   "/genoma_api/rest/products/{product_id}/movements"
+      params:
+        fromDate:  "{from_date|date}"
+        toDate:    "{to_date|date}"
+        limit:     100
+        offset:    "{offset}"
+        filterEru: "false"
+        status:    ""
+      pagination: offset
+      limit: 100
+      response:
+        extract_batch: [elements]
     # Unified transactions search — api host, Bearer auth, JSON body
     # with an array of product UUIDs. Replaces the per-product
     # /v2/products/{uuid}/transactions (assets) and
@@ -364,13 +390,19 @@ extract:
           value: { path: identifiers, where: { type: UUID },       pick: value }
         as: uuid_map
 
+      # Window start for the legacy /movements card fallback below.
+      - let: legacy_card_from
+        days_ago: 1095
+
       # Per-product /search — ONE CALL PER UUID. A multi-UUID body flips
       # ING into a sign-stripping "summary" format; a single-UUID body
       # keeps the detailed signed shape that matches the bank's XLS
       # export (verified live 2026-05-22; see API-NOTES.md). Rows attach
       # VERBATIM into a uuid→rows map keyed by the product's local uuid;
-      # the normalizer joins and translates. A product that is skipped
-      # (no v2 UUID, or a skip-listed type) simply gets no map entry, so
+      # the normalizer joins and translates. Credit cards without a v2 UUID
+      # get legacy /movements rows instead (see fetch_legacy_card_movements).
+      # A product that is skipped (no v2 UUID on a non-card, or a
+      # skip-listed type) simply gets no map entry, so
       # the normalizer still emits its account (balance-only) with no
       # transactions.
       - for_each:
@@ -385,10 +417,12 @@ extract:
           - lookup: { from: uuid_map, key: "{product.uuid}" }
             as: v2_uuid
 
-          # No stable v2 UUID → no stable id path. Skip loudly.
+          # No v2 UUID → /search can't reach the product. Credit cards
+          # (type 3) fall back to legacy /movements below; anything else
+          # is skipped loudly.
           - warn: "No v2 UUID for {product.alias} (local={product.uuid}) — skipping extraction."
-            when: { v2_uuid: { absent: true } }
-          - skip_when: { v2_uuid: { absent: true } }
+            when: { v2_uuid: { absent: true }, type: { neq: 3 } }
+          - skip_when: { v2_uuid: { absent: true }, type: { neq: 3 } }
 
           # Debit cards (type 1): not balance-bearing; the normalizer
           # drops them (kind=null). No point fetching.
@@ -407,7 +441,24 @@ extract:
             when: { type: { eq: 77 } }
           - skip_when: { type: { eq: 77 } }
 
+          # Credit card without a v2 UUID (/position-keeping only fills it
+          # for the Principal holder's active card): pull the card's full
+          # history from legacy /movements over a fixed 3-year window —
+          # the range the bank's SPA itself requests, served without SCA.
+          - note: "No v2 UUID for {product.alias} (local={product.uuid}) — fetching card history from legacy /movements."
+            when: { v2_uuid: { absent: true } }
+          - fetch: fetch_legacy_card_movements
+            when: { v2_uuid: { absent: true } }
+            args:
+              product_id: "{product.uuid}"
+              from_date:  "{legacy_card_from}"
+              to_date:    "{today}"
+            as: rows
+            safe: true
+            default: []
+
           - fetch: fetch_v2_search
+            when: { v2_uuid: { present: true } }
             args:
               uuids:     ["{v2_uuid}"]
               from_date: "{from_date}"
@@ -678,8 +729,19 @@ normalize:
                   parts: ["v2-seq", "{mv.transactionId.productId}", "{mv.transactionId.transactionSequence}"]
                   separator: ":"
                 as: v2_uuid
+              # Legacy /movements card rows (cards without a v2 UUID): key on
+              # the card-network crossingCode, scoped by PAN last-4. The row's
+              # own `uuid` is re-encrypted per session and must never win.
+              - apply: pan_last4
+                args: { value: "{mv.cardNumber}" }
+                as: card_last4
+              - apply: join_present
+                args:
+                  parts: ["legacy-xc", "{card_last4}", "{mv.crossingCode}"]
+                  separator: ":"
+                as: legacy_card_id
               - let: uuid
-                coalesce: ["{mv.uuid}", "{v2_uuid}"]
+                coalesce: ["{v2_uuid}", "{legacy_card_id}", "{mv.uuid}"]
               - skip_when: { uuid: { absent: true } }
               - apply: cents
                 args: { amount: "{mv.amount}" }
@@ -718,7 +780,21 @@ normalize:
                 as: store_cw
               - apply: join
                 args: { parts: ["{desc_stripped}", "{store_cw}"], separator: " — ", drop_empty: true }
-                as: description
+                as: joined_description
+              # Legacy card rows carry "Pago en <store>" + the same store, so
+              # the join above would repeat the merchant. Serve the raw padded
+              # store instead — the same shape /search gives the principal
+              # card — falling back to the description when there's no store
+              # (campaign cashback rows).
+              - apply: strip
+                args: { value: "{mv.store}" }
+                as: store_stripped
+              - apply: first_present
+                args: { candidates: ["{store_stripped}", "{desc_stripped}"] }
+                as: legacy_card_description
+                when: { legacy_card_id: { present: true } }
+              - let: description
+                coalesce: ["{legacy_card_description}", "{joined_description}"]
               - apply: map_status
                 args: { value: "{mv.status.description}", mapping: "{config.status_map}" }
                 as: mapped_status
