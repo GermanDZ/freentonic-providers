@@ -310,6 +310,16 @@ normalize:
               - skip_when: { date: { absent: true } }
               - let: tx_currency
                 coalesce: ["{tx.currency}", "{currency}", "EUR"]
+              # A currency exchange lists BOTH legs in the source pocket's
+              # feed: "Exchanged to BTC" (-600 EUR) and "Exchanged from EUR"
+              # (+0.01234227 BTC, minor units scaled for fiat). The second
+              # leg belongs to the target (here crypto) wallet, which this
+              # account isn't — keeping it books a bogus +12342.27 "EUR"
+              # income here. Keep only legs in the pocket's own currency.
+              - apply: equal
+                args: { a: "{tx_currency}", b: "{currency}" }
+                as: same_currency
+              - skip_when: { same_currency: { eq: false } }
               - apply: join
                 args: { parts: ["{tx.description}"] }
                 as: raw_description
