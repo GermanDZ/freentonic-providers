@@ -213,6 +213,30 @@ class RevolutNormalizerTest < Minitest::Test
     assert_equal "tx-ok", payload.transactions.first.source_id
   end
 
+  def test_skips_exchange_leg_in_another_currency
+    raw = {
+      "wallet"  => {},
+      "pockets" => [{ "id" => "p1", "currency" => "EUR", "balance" => 10_000 }],
+      "bank_details" => [],
+      "cards" => [],
+      "vaults" => [],
+      "pocket_transactions" => {
+        "p1" => [
+          { "id" => "x1", "legId" => "leg-eur", "startedDate" => 1_710_504_000_000, "amount" => -60_000,
+            "currency" => "EUR", "description" => "Exchanged to BTC", "type" => "EXCHANGE", "state" => "COMPLETED" },
+          { "id" => "x1", "legId" => "leg-btc", "startedDate" => 1_710_504_000_000, "amount" => 1_234_227,
+            "currency" => "BTC", "description" => "Exchanged from EUR", "type" => "EXCHANGE", "state" => "COMPLETED" },
+          { "id" => "tx-nocur", "startedDate" => 1_710_504_000_000, "amount" => -500,
+            "description" => "No currency field", "state" => "COMPLETED" }
+        ]
+      }
+    }
+
+    payload = normalizer.call(raw)
+    assert_equal %w[leg-eur tx-nocur], payload.transactions.map(&:source_id)
+    assert(payload.transactions.all? { |t| t.currency == "EUR" })
+  end
+
   def test_parses_iso_date_string
     raw = {
       "wallet"  => {},
